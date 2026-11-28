@@ -29,7 +29,7 @@ os.makedirs(LIBRARY_BASE_DIR, exist_ok=True)
 
 # Bump when the PDF -> Markdown structure step changes, so cached extractions
 # are re-structured (cheap, no GPU) instead of reusing stale Markdown.
-STRUCTURE_VERSION = "13"
+STRUCTURE_VERSION = "14"
 
 GPU_WAIT_TIMEOUT_S = int(os.environ.get("GPU_WAIT_TIMEOUT_S", "900"))
 GPU_POLL_S = int(os.environ.get("GPU_POLL_S", "15"))
@@ -434,6 +434,7 @@ def _summary(stats):
               ("decorations_dropped", "logos/badges removed"),
               ("figures_snapped", "figure crops fitted to the drawing"),
               ("text_layer_corrections", "misread characters corrected from the PDF text"),
+              ("spaces_restored", "missing word spaces restored"),
               ("headings_promoted", "headings recognised from the typography"),
               ("affiliations", "affiliations placed under the authors"),
               ("references_rejoined", "split references re-joined"),
@@ -577,6 +578,113 @@ def extract_markdown(pdf_file, force_ocr):
     yield (work_dir, base_name, metadata, md_content, render_preview(md_content, work_dir), gr.update(value=prepare_download(md_file, base_name, ".md"), visible=True), status, gr.update(selected=2), gr.update(interactive=True), gr.update(visible=False), gr.update(interactive=True), gr.update(visible=False))
 
 
+# ------------------------------------------------------------------ Markdown input
+
+MD_SESSION_DIR = os.environ.get("MD_SESSION_DIR", "/tmp/epub_md")
+MD_SUFFIXES = (".md", ".markdown", ".txt")
+_MD_IMAGE_REF = re.compile(r'!\[(?:\\.|[^\]\\])*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)|<img\b[^>]*\bsrc="([^"]+)"', re.I)
+
+
+def _read_text(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(enc).replace("\r\n", "\n")
+        except UnicodeDecodeError:
+            pass
+    return data.decode("latin-1").replace("\r\n", "\n")
+
+
+def _safe_filename(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", name or "")
+    return re.sub(r"\s+", " ", name).strip(" .")[:80] or "document"
+
+
+def _is_md_session(work_dir):
+    return bool(work_dir) and os.path.abspath(work_dir).startswith(os.path.abspath(MD_SESSION_DIR) + os.sep)
+
+
+def _md_title(md_text):
+    """(title, from_front_matter) of a Markdown document: its YAML front matter's
+    title, else its first top-level heading."""
+    front = re.match(r"\A---[ \t]*\n(.*?)\n(?:---|\.\.\.)[ \t]*$", md_text or "", re.S | re.M)
+    if front:
+        m = re.search(r"^title\s*:\s*(.*)$", front.group(1), re.M)
+        if m:
+            return m.group(1).strip().strip("'\"") or None, True
+    for line in (md_text or "").split("\n"):
+        m = re.match(r"#\s+(.+?)\s*(?:\{[^}]*\})?\s*#*\s*$", line)
+        if m:
+            title = re.sub(r"[*_`\\]", "", m.group(1)).strip()
+            if title:
+                return title, False
+    return None, False
+
+
+def _md_metadata(md_text):
+    """EPUB metadata for a Markdown document. A front-matter title is left to pandoc,
+    which reads the front matter itself (and with it author, date, language)."""
+    title, from_front = _md_title(md_text)
+    return {"title": title} if title and not from_front else {}
+
+
+def start_from_markdown(files):
+    """Opens the editor on an uploaded Markdown file (with the images it uses), or
+    empty to paste into. The work dir is temporary: the text is the user's own."""
+    now = time.time()
+    for d in glob.glob(os.path.join(MD_SESSION_DIR, "*")):
+        try:
+            if now - os.path.getmtime(d) > 24 * 3600:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+    paths = [_upload_path(f) for f in files or []]
+    mds = [p for p in paths if p.lower().endswith(MD_SUFFIXES)]
+    if len(mds) > 1:
+        gr.Warning("Upload one Markdown file at a time (its images may go along with it).")
+        return (gr.update(),) * 11
+    work_dir = os.path.join(MD_SESSION_DIR, uuid.uuid4().hex[:12], "md")
+    os.makedirs(work_dir, exist_ok=True)
+    base_name, md_text, status = None, "", "✍️ Paste your Markdown into the editor."
+    if mds:
+        base_name = _safe_filename(os.path.splitext(os.path.basename(mds[0]))[0])
+        md_text = _read_text(mds[0])
+        with open(os.path.join(work_dir, f"{base_name}.md"), "w", encoding="utf-8") as f:
+            f.write(md_text)
+        status = f"📄 Loaded {os.path.basename(mds[0])}."
+    # Images go where the Markdown looks for them ("images/fig1.png" -> work_dir/images/fig1.png).
+    images = {os.path.basename(p): p for p in paths if p not in mds}
+    placed, missing = 0, 0
+    for m in _MD_IMAGE_REF.finditer(md_text):
+        ref = (m.group(1) or m.group(2) or "").split("#")[0].split("?")[0]
+        if not ref or re.match(r"[a-z][\w+.-]*:", ref, re.I):
+            continue
+        rel = os.path.normpath(ref.lstrip("/"))
+        if rel.startswith(".."):
+            continue
+        src = images.get(os.path.basename(rel))
+        dest = os.path.join(work_dir, rel)
+        if src and not os.path.exists(dest):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy(src, dest)
+            placed += 1
+        elif not src and not os.path.exists(dest):
+            missing += 1
+    for name, src in images.items():          # not referenced (yet): next to the text
+        dest = os.path.join(work_dir, name)
+        if not os.path.exists(dest):
+            shutil.copy(src, dest)
+    if placed:
+        status += f" {placed} image(s) attached."
+    gr.Info(status)
+    if missing:
+        gr.Warning(f"{missing} image(s) the text refers to were not uploaded: they will be missing from the EPUB.")
+    return (work_dir, base_name, _md_metadata(md_text), md_text, render_preview(md_text, work_dir),
+            gr.update(value=None, visible=False), status, "", gr.update(value=None), gr.update(value=None),
+            gr.update(selected=2))
+
+
 def _compile(md_text, metadata_dict, include_toc, math_mode, work_dir, base_name):
     """Markdown -> EPUB + kepub in work_dir. Returns (epub_path, kepub_path, notes)."""
     session_dir = os.path.dirname(work_dir)
@@ -642,6 +750,13 @@ def build_epub(md_text, metadata_dict, include_toc, math_mode, work_dir, base_na
     if not work_dir:
         yield gr.update(value=None), gr.update(value=None), "⚠️ No session."
         return
+    if not (md_text or "").strip():
+        yield gr.update(value=None), gr.update(value=None), "⚠️ The editor is empty."
+        return
+    if _is_md_session(work_dir):
+        # Started from Markdown: the title follows the text as edited.
+        metadata_dict = _md_metadata(md_text)
+        base_name = base_name or _safe_filename(_md_title(md_text)[0])
     try:
         yield gr.update(value=None), gr.update(value=None), "⏳ Rendering Math locally & Compiling..."
         out_epub_path, out_kepub_path, notes = _compile(md_text, metadata_dict, include_toc, math_mode, work_dir, base_name)
@@ -730,7 +845,14 @@ with gr.Blocks(title="PDF to EPUB Wizard") as interface:
                     start_btn = gr.Button("Start Extraction", variant="primary", interactive=False)
                     stop_btn = gr.Button("🛑 Stop", variant="stop", visible=False)
                     mobile_warn = gr.Markdown("⚠️ **Keep tab open!**", visible=False)
-                step1_status = gr.Textbox(label="Logs", interactive=False, lines=7)
+                with gr.Column(variant="panel"):
+                    gr.Markdown("**…or start from Markdown**  \n"
+                                "Upload a `.md` file (add the images it uses, if any), or open an empty editor and "
+                                "paste your text. The title comes from YAML front matter or the first `# heading`.")
+                    md_input = gr.File(label="Upload Markdown (optional)", file_count="multiple",
+                                       file_types=[".md", ".markdown", ".txt", "image"])
+                    md_start_btn = gr.Button("✍️ Open in Editor")
+            step1_status = gr.Textbox(label="Logs", interactive=False, lines=7)
 
         with gr.TabItem("2️⃣ Review & Edit", id=2):
             with gr.Row():
@@ -743,7 +865,7 @@ with gr.Blocks(title="PDF to EPUB Wizard") as interface:
         with gr.TabItem("3️⃣ Build EPUB", id=3):
             with gr.Row():
                 with gr.Column():
-                    gr.Markdown("*(PDF Metadata has been captured and will be applied automatically)*")
+                    gr.Markdown("*(Metadata from the PDF, or the Markdown's title, is applied automatically)*")
                     toc_checkbox = gr.Checkbox(label="Generate TOC", value=True)
                     math_radio = gr.Radio(["SVG (works on all readers)", "MathML (smaller; Apple Books, Thorium)"],
                                           value="MathML (smaller; Apple Books, Thorium)" if DEFAULT_MATH_MODE == "mathml" else "SVG (works on all readers)",
@@ -794,6 +916,13 @@ with gr.Blocks(title="PDF to EPUB Wizard") as interface:
     pdf_input.change(
         fn=reset_ui,
         outputs=[session_state, basename_state, metadata_state, md_editor, md_preview, md_output, step1_status, step2_status, kobo_output, std_output, wizard_tabs, start_btn, stop_btn, pdf_input, mobile_warn]
+    )
+
+    md_start_btn.click(
+        fn=start_from_markdown,
+        inputs=[md_input],
+        outputs=[session_state, basename_state, metadata_state, md_editor, md_preview, md_output, step1_status,
+                 step2_status, kobo_output, std_output, wizard_tabs]
     )
 
     continue_btn.click(fn=lambda: gr.update(selected=3), outputs=[wizard_tabs])

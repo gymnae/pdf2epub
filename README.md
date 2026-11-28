@@ -23,6 +23,7 @@ Volumes:
 ## Use
 
 - **Wizard**: upload a PDF, review and edit the Markdown, then build the EPUB.
+- **From Markdown**: on the Upload tab, upload a `.md` file (along with the images it references, if any) or open an empty editor and paste your text. Then edit and build as usual. The title comes from the YAML front matter (with author, date and so on), else from the first `# heading`. These sessions are temporary and are deleted after a day.
 - **Bulk Convert**: upload several PDFs and get the EPUBs straight away, plus a zip of all of them. This skips the edit step. Edits you saved earlier in the wizard are still applied.
 
 Repeat runs of the same PDF reuse the cached extraction. Only one marker run happens at a time; other jobs queue first come, first served.

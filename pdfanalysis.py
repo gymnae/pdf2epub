@@ -83,6 +83,7 @@ class PdfAnalyzer:
         self._scanned = None
         self._running = None
         self._ligature_table = None
+        self._glued_cache = {}
 
     def close(self):
         try:
@@ -578,6 +579,67 @@ class PdfAnalyzer:
         for w in text.split():
             m = re.fullmatch(r"(\W*)(.*?)(\W*)", w)
             out.append(m.group(1) + repairs.get(m.group(2), m.group(2)) + m.group(3))
+        return out
+
+    # ------------------------------------------------------------- lost spaces
+
+    def glued_words(self, index):
+        """[(glued, spaced)] words a page's text layer runs together although the page
+        shows a gap between them: some PDF writers move the pen instead of setting a
+        space ("WaterAbstraction", "underArt.", "context(~5"). A gap counts when it is
+        far wider than the letter gaps of its font and a good part of the page's usual
+        word space. Only words whose every occurrence on the page is glued, so replacing
+        them in marker's text is safe."""
+        if index in self._glued_cache:
+            return self._glued_cache[index]
+        glyphs = self._glyphs(index)
+
+        def same_line(a, b):
+            return a[2] > 0 and abs(a[4] - b[4]) < 0.3 * a[2] and b[6][0] >= a[6][0]
+
+        def usable(g):
+            return g[0].strip() and not g[1] and g[0] not in "￾\x02" and g[6] is not None
+
+        inner, spaces = {}, []                 # font key -> letter gaps (em); word gaps (em)
+        pairs = []                             # (glyph index, gap in em, font key)
+        for i in range(len(glyphs) - 1):
+            a, b = glyphs[i], glyphs[i + 1]
+            if not usable(a):
+                continue
+            if b[0] == " " and i + 2 < len(glyphs) and usable(glyphs[i + 2]) and same_line(a, glyphs[i + 2]):
+                spaces.append((glyphs[i + 2][6][0] - a[6][2]) / a[2])
+            elif usable(b) and same_line(a, b) and a[7] == b[7]:
+                key = (a[7], round(a[2], 1))
+                gap = (b[6][0] - a[6][2]) / a[2]
+                inner.setdefault(key, []).append(gap)
+                pairs.append((i, gap, key))
+        cuts = set()
+        if len(spaces) >= 10:
+            space = statistics.median(spaces)
+            pooled = sorted(g for gaps in inner.values() for g in gaps)   # for fonts used for a line or two
+            limits = {}
+            for key, gaps in inner.items():
+                gaps = sorted(gaps) if len(gaps) >= 40 else pooled
+                if len(gaps) >= 40:
+                    limits[key] = max(0.05, 4 * gaps[int(len(gaps) * 0.98)], 0.4 * space)
+            gap_at = {i: gap for i, gap, _ in pairs}
+            for i, gap, key in pairs:
+                a, b = glyphs[i][0], glyphs[i + 1][0]
+                # Letter-spaced text ("R E S E A R C H") has the same gap all along.
+                spaced_out = any(gap_at.get(j, 0) > gap / 2 for j in (i - 1, i + 1))
+                if key in limits and gap >= limits[key] and gap <= 3 * space and not spaced_out \
+                        and (a.isalnum() or a in ".,;:)]") and (b.isalnum() or b in "(["):
+                    cuts.add(i)
+        out = []
+        if cuts:
+            text = "".join(g[0] + ("\x00" if i in cuts else "") for i, g in enumerate(glyphs))
+            text = re.sub(r"[￾\x02]\s*", "", text)
+            words = text.split()
+            plain = Counter(w for w in words if "\x00" not in w)
+            found = Counter(w for w in words if "\x00" in w)
+            out = [(w.replace("\x00", ""), w.replace("\x00", " ")) for w in found
+                   if not plain[w.replace("\x00", "")]]
+        self._glued_cache[index] = out
         return out
 
     # ------------------------------------------------------------- ligatures

@@ -919,6 +919,81 @@ def _shredded_table(html):
     return len(broken) >= 3 and len(frags) >= 20 and sum(len(f) <= 2 for f in frags) >= 0.6 * len(frags)
 
 
+# A cell line that starts a new item rather than continuing the previous line:
+# bullets, "1) ...", "a) ...", a dash used as a bullet.
+_CELL_ITEM = re.compile(r"^\s*(?:[" + "".join(BULLETS) + r"■□▫►▶✓✔➢→]|[-–—]\s|\(?\d{1,2}[.)]\s|\(?[a-z]\)\s)")
+_CELL_VALUE = re.compile(r"^\s*[(\[~±+\-−–]*\d")
+_LINE_LABEL = re.compile(r"\s*(?:[" + "".join(BULLETS) + r"■□▪►▶✓✔➢–—-]\s|\(?(?:[A-Za-z]\.)?\d{1,2}(?:\.\d{1,2})+\.?\s"
+                         r"|\(?\d{1,2}[.)]\s|\(?[a-z]\)\s|[A-Z]\.\d)")
+_SUSPENDED_HYPHEN = re.compile(r"(und|oder|bzw\.?|sowie|bis|and|or|to)\b", re.I)
+
+
+def _unwrap_cells(xhtml):
+    """marker puts a <br> at every line end of a cell, so a cell keeps the PDF's
+    column width (one word per line when the PDF's text layer has a line per word).
+    The lines are re-joined so the reader can wrap them to its screen. A break stays
+    before a bullet or numbered item and between stacked values ("4.180 kJ (25 °C)"
+    over "4.191 kJ (10 °C)")."""
+    def join(m):
+        lines = m.group(2).split("<br/>")
+        out = lines[0]
+        for nxt in lines[1:]:
+            prev, a, b = out, html_plain(out), html_plain(nxt)
+            if not a or not b:
+                out = prev + nxt                        # an empty line: no break, no space
+            elif _CELL_ITEM.match(b) or (_CELL_VALUE.match(a) and _CELL_VALUE.match(b) and not a.endswith(",")):
+                out = prev + "<br/>" + nxt
+            elif re.search(r"[^\W\d_]-$", a) and _SUSPENDED_HYPHEN.match(b):
+                out = prev.rstrip() + " " + nxt.lstrip()      # "Sozial- und Bildungssystem"
+            elif re.search(r"[^\W\d_]-$", a) and re.match(r"[a-zäöüß]", b):
+                out = re.sub(r"-(\s*(?:</[a-z]+>\s*)*)$", r"\1", prev.rstrip()) + nxt.lstrip()   # hyphenated word
+            elif a.endswith("/") or re.search(r"\w-$", a):
+                out = prev.rstrip() + nxt.lstrip()      # URLs, "and/or", "Data-Driven"
+            else:
+                out = prev.rstrip() + " " + nxt.lstrip()
+        return m.group(1) + out.strip() + m.group(3)
+
+    return re.sub(r"(<t[hd]\b[^>]*>)(.*?)(</t[hd]>)", join, xhtml, flags=re.S)
+
+
+def _fix_overspan(table):
+    """A header cell marker gave one column too many ("Economic focus" colspan=2 over
+    a single column) adds an empty column to the whole table. When the other rows
+    agree on fewer columns, the extra span is taken off again. Tables with rowspans
+    are left alone: their row widths do not add up this simply."""
+    rows, stack = [], [table]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, str):
+            continue
+        if n.tag == "tr":
+            rows.append([c for c in n.children if not isinstance(c, str) and c.tag in ("td", "th")])
+        else:
+            stack.extend(reversed(n.children))
+
+    def span(c, key="colspan"):
+        try:
+            return max(1, int(c.attrs.get(key) or 1))
+        except ValueError:
+            return 1
+
+    if len(rows) < 3 or any(span(c, "rowspan") > 1 for r in rows for c in r):
+        return
+    widths = [sum(span(c) for c in r) for r in rows]
+    common = max(set(widths), key=widths.count)
+    if widths.count(common) < len(rows) / 2 or max(widths) == common:
+        return
+    for r, w in zip(rows, widths):
+        excess = w - common
+        for c in reversed(r):
+            if excess <= 0:
+                break
+            cut = min(excess, span(c) - 1)
+            if cut:
+                c.attrs["colspan"] = str(span(c) - cut) if span(c) - cut > 1 else None
+                excess -= cut
+
+
 def _table_columns(table):
     best = 0
     stack = [table]
@@ -1283,36 +1358,42 @@ class Converter:
 
     def _ligature_fix(self, items):
         """Ligatures the PDF's text layer maps to their first letter only ("Te", "efects",
-        "food" for "The", "effects", "flood"): marker reads that text, so its words carry
-        the same gaps. The analyzer works out the missing letters from glyph widths."""
+        "food" for "The", "effects", "flood"), and word spaces it leaves out where the PDF
+        moves the pen instead ("WaterAbstraction"): marker reads that text, so its words
+        carry the same faults. The analyzer works both out from glyph positions."""
         if self.an is None:
             return
         for page in sorted({it.page for it in items}):
-            try:
-                repairs = self.an.ligature_repairs(page)
-            except Exception:
-                continue
-            if not repairs:
-                continue
-            pattern = re.compile(r"(?<![\w&])(" + "|".join(re.escape(htmllib.escape(old, quote=False))
-                                                          for old, _ in repairs) + r")(?!\w)")
-            table = {htmllib.escape(old, quote=False): htmllib.escape(new, quote=False) for old, new in repairs}
-
-            def fix(html):
-                parts = re.split(r"(<math\b.*?</math>|<[^>]+>)", html, flags=re.S)
-                for k in range(0, len(parts), 2):
-                    parts[k], n = pattern.subn(lambda m: table[m.group(1)], parts[k])
-                    if n:
-                        self._count("ligatures_restored", n)
-                return "".join(parts)
-
-            for it in items:
-                if it.page != page:
+            for source, stat in ((self.an.ligature_repairs, "ligatures_restored"),
+                                 (self.an.glued_words, "spaces_restored")):
+                try:
+                    repairs = source(page)
+                except Exception:
                     continue
-                it.html = fix(it.html)
-                it.children = [fix(c) if isinstance(c, str) else c for c in it.children]
-                if it.caption is not None:
-                    it.caption.html = fix(it.caption.html)
+                if repairs:
+                    self._word_repairs(items, page, repairs, stat)
+
+    def _word_repairs(self, items, page, repairs, stat):
+        """Replaces whole words of marker's text on one page: [(old, new)]."""
+        pattern = re.compile(r"(?<![\w&])(" + "|".join(re.escape(htmllib.escape(old, quote=False))
+                                                      for old, _ in repairs) + r")(?!\w)")
+        table = {htmllib.escape(old, quote=False): htmllib.escape(new, quote=False) for old, new in repairs}
+
+        def fix(html):
+            parts = re.split(r"(<math\b.*?</math>|<[^>]+>)", html, flags=re.S)
+            for k in range(0, len(parts), 2):
+                parts[k], n = pattern.subn(lambda m: table[m.group(1)], parts[k])
+                if n:
+                    self._count(stat, n)
+            return "".join(parts)
+
+        for it in items:
+            if it.page != page:
+                continue
+            it.html = fix(it.html)
+            it.children = [fix(c) if isinstance(c, str) else c for c in it.children]
+            if it.caption is not None:
+                it.caption.html = fix(it.caption.html)
 
     def _table_text_fix(self, items):
         """Table cells against the text layer: marker drops range dots ("40 2" for
@@ -2187,6 +2268,8 @@ class Converter:
         cap = self._caption_md(it)
         if cap:
             parts.append(escape_line_start(cap))
+        if table is not None:
+            _fix_overspan(table)
         cols = _table_columns(table) if table is not None else 0
         wide = cols >= TABLE_IMAGE_MIN_COLS
         if table is None or wide or it.drawn:
@@ -2198,7 +2281,7 @@ class Converter:
                 parts.append(f"![]({rel}){{.table-image}}")
         if table is not None and not it.drawn:
             cls = "table-wrap table-wide" if cols >= TABLE_WIDE_COLS else "table-wrap"
-            parts.append(f"::: {{.{cls.replace(' ', ' .')}}}\n```{{=html}}\n{safe_html(table)}\n```\n:::")
+            parts.append(f"::: {{.{cls.replace(' ', ' .')}}}\n```{{=html}}\n{_unwrap_cells(safe_html(table))}\n```\n:::")
         if it.legend:
             ctx = self._ctx(it.page)
             # Notes set side by side in the PDF arrive as one line: "3) GABALLA ... 4) KÁLMÁN ..."
@@ -2414,10 +2497,10 @@ class Converter:
 
     # ---- lists
 
-    def _body_lines(self, page):
-        """-> (lines, body_left, body_height) of a page's text layer (page fractions);
-        body text is the dominant size among wide lines, its left edge their median."""
-        cache = self.__dict__.setdefault("_body_line_cache", {})
+    def _page_body(self, page):
+        """-> (lines, body lines, body height) of a page's text layer (page fractions);
+        body lines are the wide lines in the dominant size."""
+        cache = self.__dict__.setdefault("_page_body_cache", {})
         if page not in cache:
             cache[page] = None
             try:
@@ -2428,8 +2511,72 @@ class Converter:
             if len(wide) >= 3:
                 body_h = statistics.median_low(fr[3] - fr[1] for fr in wide)
                 body = [fr for fr in wide if abs((fr[3] - fr[1]) - body_h) <= 0.08 * body_h]
-                cache[page] = (lines, statistics.median(fr[0] for fr in body), body_h)
+                cache[page] = (lines, body, body_h)
         return cache[page]
+
+    def _labelled_lines(self, page):
+        """Body line boxes of a page whose text opens with a list label or bullet."""
+        metrics = self._page_body(page)
+        if metrics is None:
+            return set()
+        body = set(metrics[1])
+        return {fr for fr, _, t in metrics[0] if fr in body and _LINE_LABEL.match(t)}
+
+    def _column_lefts(self, parity):
+        """Left edges of the body text columns on odd or even pages (books mirror their
+        margins): the leftmost edge many lines start at, and any further one a column
+        width to its right. Pooled over the document, because a page that is all
+        bullet points has no line at the margin to measure."""
+        cache = self.__dict__.setdefault("_column_left_cache", {})
+        if parity not in cache:
+            pages = list(range(parity, len(self.an), 2))
+            if len(pages) > 30:
+                pages = [pages[int(i * len(pages) / 30)] for i in range(30)]
+            # Lines opening with a label ("C.1.3", "2.1", "a)") or a bullet may hang
+            # left of the text column: they do not mark its edge.
+            starts = sorted((fr[0], p) for p in pages for fr in (self._page_body(p) or ((), (), 0))[1]
+                            if fr not in self._labelled_lines(p))
+            clusters = []
+            for x, p in starts:
+                if clusters and x - clusters[-1][-1][0] <= 0.006:
+                    clusters[-1].append((x, p))
+                else:
+                    clusters.append([(x, p)])
+            # A margin recurs on many pages; a few pages set differently (wide tables,
+            # a title page) do not move it.
+            n_pages = len({p for _, p in starts})
+            cols = []
+            for c in clusters:
+                x = statistics.median(v for v, _ in c)
+                if (len(c) >= max(3, 0.05 * len(starts)) and len({p for _, p in c}) >= max(1, 0.3 * n_pages)
+                        and (not cols or x - cols[-1] >= 0.25)):
+                    cols.append(x)
+            cache[parity] = cols
+        return cache[parity]
+
+    def _body_lines(self, page):
+        """-> (lines, body_lefts, body_height) of a page's text layer (page fractions).
+        body_lefts: where body text starts, one edge per column."""
+        metrics = self._page_body(page)
+        if metrics is None:
+            return None
+        lines, body, body_h = metrics
+        cols = self._column_lefts(page % 2)
+        # A page set differently (a wider title page, a landscape spread): its own lines.
+        outside = sum(fr[0] < cols[0] - 0.01 for fr in body) if cols else 0
+        if not cols or outside >= max(2, 0.2 * len(body)):
+            cols = [statistics.median(fr[0] for fr in body)]
+        # Labels hanging in the margin ("C.1.3" with the text indented after it): the
+        # text column is where the unlabelled lines start.
+        labelled = self._labelled_lines(page)
+        plain = [fr for fr in body if fr not in labelled]
+
+        def at_margin(fr):
+            return any(abs(fr[0] - c) <= 0.008 for c in cols)
+
+        if len(plain) >= 3 and any(at_margin(fr) for fr in labelled) and not any(at_margin(fr) for fr in plain):
+            cols = [statistics.median(fr[0] for fr in plain)]
+        return lines, cols, body_h
 
     def _li_parts(self, page, li, box, in_refs=False):
         """-> [(kind, html)] for one list item marker found: kind "li" (a real item),
@@ -2439,10 +2586,13 @@ class Converter:
         metrics = self._body_lines(page) if self.an is not None and not in_refs else None
         if metrics is None:
             return [("para" if _run_in(text) else "li", li)]
-        lines, body_left, body_h = metrics
+        lines, body_lefts, body_h = metrics
         x0, y0, x1, y1 = box
+        # Lines at least half inside the item's box: marker's boxes run a little into
+        # the next item's first line, or stop a little short of their own.
         mine = [(fr, t) for fr, n, t in lines if t.strip()
-                and x0 - 0.01 <= (fr[0] + fr[2]) / 2 <= x1 + 0.01 and y0 - 0.004 <= (fr[1] + fr[3]) / 2 <= y1 + 0.004]
+                and x0 - 0.01 <= (fr[0] + fr[2]) / 2 <= x1 + 0.01
+                and min(fr[3], y1 + 0.002) - max(fr[1], y0 - 0.002) >= 0.5 * (fr[3] - fr[1])]
         if not mine:
             return [("para" if _run_in(text) else "li", li)]
 
@@ -2450,7 +2600,7 @@ class Converter:
             return (fr[3] - fr[1]) < 0.92 * body_h
 
         def flush(fr):
-            return abs(fr[0] - body_left) <= 0.008
+            return any(abs(fr[0] - left) <= 0.008 for left in body_lefts)
 
         if "<math" in li:
             return [("li", li)]

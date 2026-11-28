@@ -3,6 +3,9 @@
 # marker 1.10.1), so the torch-based 1.10 line fits this host better.
 marker-pdf==1.10.2
 surya-ocr==0.17.1
+# marker imports six (renderers/markdown.py) without declaring it; it used to come
+# with markdownify, which dropped it in 1.2.4.
+six
 # PyPI build with bundled CUDA 12.8 libraries: only the host's NVIDIA driver is
 # needed, no CUDA base image. Newer torch defaults to newer CUDA (= newer driver).
 torch==2.8.0

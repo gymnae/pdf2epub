@@ -51,6 +51,21 @@ Set these as environment variables in `docker-compose.yml`.
 
 Changes to `structure.py` require bumping `STRUCTURE_VERSION` in `app.py`, so cached documents are restructured.
 
+### Regression corpus
+
+Every document in the library doubles as a test case: marker's JSON and the PDF are already there, so the corpus grows with every upload. Approved snapshots of the structure step's output are kept in `library/.regress/<hash>/` (the app ignores that folder). Run the check from a checkout, in the image, against the running app's library:
+
+```sh
+docker run --rm --volumes-from pdf-to-epub-gpu -v "$PWD:/src" -w /src \
+    --entrypoint /venv/bin/python ghcr.io/gymnae/pdf2epub tests/regress.py run
+```
+
+- `run` converts every document again with the checkout's code and shows changed paragraphs word by word, plus changed stats, titles and image sizes. Documents uploaded since the last run are listed as `NEW`.
+- `accept <case>` (hash prefix or part of the file name), `accept --new` or `accept --all` makes the current output the snapshot. Snapshots are a baseline, not ground truth: accept a change when the output got better.
+- `skip <case>` leaves a document out, `list` shows every document and its state.
+
+Run it before every change to `structure.py` or `pdfanalysis.py`.
+
 To check that the built image works:
 
 ```sh

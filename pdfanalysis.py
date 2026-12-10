@@ -32,6 +32,9 @@ COVER_SHEET_MARKERS = (
     "accepted manuscript", "receive free email alerts", "view the article online",
     "terms of service", "use of this article is subject to", "reprints and permissions",
     "rights and permissions", "article information",
+    # Taylor & Francis / Informa
+    "this article was downloaded by", "please scroll down for article", "to link to this article",
+    "publication details, including instructions for authors",
     # ResearchGate
     "see discussions, stats, and author profiles", "all content following this page was uploaded by",
     "requested enhancement of the downloaded file", "view project", "see profile",

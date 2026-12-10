@@ -53,6 +53,11 @@ REFERENCE_HEADINGS = re.compile(
     r"^\W*(references|bibliography|literature( cited)?|works cited|sources|literatur(verzeichnis)?|"
     r"quellen(verzeichnis)?|références|bibliografía)\W*$", re.I)
 FOOTNOTE_SYMBOLS = "*∗†‡§¶‖"
+# Publisher download stamps printed up the side of each page (Wiley, Taylor & Francis, JSTOR...).
+# OCR reads them a little differently on every page, so they don't count as repeated text.
+DOWNLOAD_STAMP = re.compile(
+    r"downloaded from|this content downloaded|terms and conditions|terms of use|"
+    r"creative commons licen[cs]e|for personal use only|online library", re.I)
 BULLETS = {"•", "●", "▪", "◦", "‣", "∙", "·"}
 ELLIPSES = {"...", "…", "–", "-"}
 CAPTION_LABEL = re.compile(r"^\W*(fig(ure)?|tab(le)?|abb(ildung)?|tabelle|plate|chart|scheme)\.?\s*[\dIVXS]", re.I)
@@ -1739,9 +1744,13 @@ class Converter:
     @staticmethod
     def _in_margin(it):
         x0, y0, x1, y1 = it.bbox
-        top_bottom = y1 < 0.1 or y0 > 0.9
-        side = (x1 < 0.1 or x0 > 0.9) and (x1 - x0) < 0.08   # e.g. vertical "Downloaded from" stamps
-        return top_bottom or side
+        # side: e.g. vertical "Downloaded from" stamps
+        return y1 < 0.1 or y0 > 0.9 or Converter._in_side_margin(it)
+
+    @staticmethod
+    def _in_side_margin(it):
+        x0, y0, x1, y1 = it.bbox
+        return (x1 < 0.1 or x0 > 0.9) and (x1 - x0) < 0.08
 
     def _drop_noise(self, items):
         if self.drop_cover and self.an is not None:
@@ -1783,7 +1792,8 @@ class Converter:
                 boilerplate = ((key(it) in repeated_margin and (self._in_margin(it) or (
                                    key(it) in margin_keys and len(text) <= 60)))
                                or (key(it) in repeated and len(pages_of[key(it)]) >= 0.5 * self.page_count
-                                   and not sentence))
+                                   and not sentence)
+                               or (self._in_side_margin(it) and DOWNLOAD_STAMP.search(text) is not None))
                 page_number = (self._in_margin(it) or outside(it)) and re.fullmatch(r"(page\s*)?\d{1,4}(\s*(of|/)\s*\d{1,4})?", text, re.I)
                 junk = re.fullmatch(r"[\d():,;.\-]{8,}", text) is not None  # e.g. Nature's "1234567890():,;"
                 # Headings stay: "Chapter 3" atop each chapter opener recurs like a running head.
